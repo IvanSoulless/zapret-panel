@@ -1,3 +1,21 @@
+# Zapret Panel
+
+**Zapret Panel — неофициальный форк [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube), не продукт команды Flowseal.**
+
+Панель для Windows x64: управление Zapret, VPN с подписками и профилями маршрутизации, диагностика и настройки в одном окне.
+
+[Скачать для Windows x64](https://github.com/IvanSoulless/zapret-panel/releases/latest) — в релизе выберите файл `-windows-x64.exe`.
+
+## Как выглядит приложение
+
+![Экран VPN Zapret Panel: выбор подписки и сервера, режим подключения и график сетевой активности](gui/docs/vpn-preview.png)
+
+*Экран VPN в версии 1.1.0, демонстрационные данные.*
+
+---
+
+Ниже — документация исходного проекта Flowseal.
+
 <div align="center">
 
 # <img src="https://cdn-icons-png.flaticon.com/128/5968/5968756.png" height=28 /> <a href="https://github.com/Flowseal/">Flowseal</a><a href="https://github.com/Flowseal/zapret-discord-youtube">/zapret-discord-youtube</a> <img src="https://cdn-icons-png.flaticon.com/128/1384/1384060.png" height=28 />
