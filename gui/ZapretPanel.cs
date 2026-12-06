@@ -1042,17 +1042,19 @@ sealed class PanelApp : Form {
   try{Clipboard.SetText(report.ToString());status.Text="Диагностика скопирована без личных путей и настроек прокси.";}
   catch{status.Text="Буфер обмена занят. Попробуй ещё раз.";}
  }
+ ContextMenuStrip appOptionsMenu;
  void ShowAppOptions(){
-  var menu=new ContextMenuStrip();
+  if(appOptionsMenu!=null){appOptionsMenu.Show(appOptions,new Point(0,appOptions.Height));return;}
+  var menu=appOptionsMenu=new ContextMenuStrip();
+  FormClosed+=(sender,args)=>{menu.Close();menu.Dispose();};
   menu.Items.Add("Создать ярлык на рабочем столе",null,(s,e)=>{
    try{PanelUpdate.WriteShortcut(Application.ExecutablePath);status.Text="Готово: ярлык «Zapret Panel — запуск» на рабочем столе.";}
    catch(Exception ex){ShowUpdateResult(PanelUpdate.Explain(ex),MessageBoxIcon.Warning);}
   });
-  var prior=PanelUpdate.Previous();
-  var back=menu.Items.Add("Вернуться к предыдущей версии",null,(s,e)=>Rollback(prior));
-  back.Enabled=prior!=null;
+  var back=menu.Items.Add("Вернуться к предыдущей версии",null,(s,e)=>
+   BeginInvoke(new Action(()=>Rollback(PanelUpdate.Previous()))));
+  menu.Opening+=(s,e)=>back.Enabled=PanelUpdate.Previous()!=null;
   menu.Items.Add("Скопировать диагностику",null,(s,e)=>CopyDiagnostics());
-  menu.Closed+=(s,e)=>menu.Dispose();
   menu.Show(appOptions,new Point(0,appOptions.Height));
  }
  void Rollback(string prior){
