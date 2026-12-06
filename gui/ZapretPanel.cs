@@ -27,7 +27,8 @@ static class Program {
    Engine.Cache=Path.Combine(folder,"verify-flowseal");
    try {
     var result=Engine.Fetch();
-    File.WriteAllText(Path.Combine(folder,"verify-result.txt"),result.Tag+" | profiles: "+result.Profiles().Length);
+    foreach(var name in result.Profiles())Engine.QuietProfile(File.ReadAllText(Path.Combine(result.Root,name)));
+    File.WriteAllText(Path.Combine(folder,"verify-result.txt"),result.Tag+" | quiet profiles: "+result.Profiles().Length);
    }catch(Exception e){File.WriteAllText(Path.Combine(folder,"verify-result.txt"),e.ToString());Environment.ExitCode=1;}
    return;
   }
@@ -46,6 +47,7 @@ sealed class Job : IDisposable {
   public Basic basic; public ulong a,b,c,d,e,f; public UIntPtr g,h,i,k;
  }
  IntPtr h;
+ public string Runner;
  public Job() {
   h=CreateJobObject(IntPtr.Zero,null);
   if(h==IntPtr.Zero) throw new InvalidOperationException("Не удалось создать группу процессов.");
@@ -57,7 +59,7 @@ sealed class Job : IDisposable {
  public void Add(Process p) {
   if(!AssignProcessToJobObject(h,p.Handle)) throw new InvalidOperationException("Windows не разрешила отслеживать дочерний процесс.");
  }
- public void Dispose() { if(h!=IntPtr.Zero) { CloseHandle(h); h=IntPtr.Zero; } }
+ public void Dispose() { if(h!=IntPtr.Zero) { CloseHandle(h); h=IntPtr.Zero; } if(Runner!=null){try{File.Delete(Runner);}catch(IOException){}catch(UnauthorizedAccessException){}} }
 }
 sealed class Engine {
  public string Root, Tag;
@@ -144,15 +146,27 @@ sealed class Engine {
  public static bool ExternalRunning() {
   return Process.GetProcessesByName("winws").Concat(Process.GetProcessesByName("winws2")).Any(p=>{using(p)return !p.HasExited;});
  }
+ static readonly Regex StartLine = new Regex(@"(?im)^([ \t]*)start[ \t]+""[^""\r\n]*""[ \t]+/min[ \t]+(?=""%BIN%winws2\.exe"")");
+ internal static string QuietProfile(string original) {
+  if(StartLine.Matches(original).Count!=1)throw new InvalidDataException("Профиль имеет неизвестный формат тихого запуска.");
+  return StartLine.Replace(original,"$1start \"\" /b ",1);
+ }
  public Job Start(string profile) {
   if(!Profiles().Contains(profile,StringComparer.OrdinalIgnoreCase)) throw new ArgumentException("Профиль отсутствует.");
   if(ExternalRunning()) throw new InvalidOperationException("Уже работает другая копия Zapret. Панель её не останавливает.");
   var job=new Job(); Process p=null;
   try {
+   var actual=profile;
+   var source=File.ReadAllText(Path.Combine(Root,profile));
+   if(File.Exists(Path.Combine(Root,@"bin\winws2.exe"))){
+    actual=".panel-"+Guid.NewGuid().ToString("N")+".cmd";
+    job.Runner=Path.Combine(Root,actual);
+    File.WriteAllText(job.Runner,QuietProfile(source),new UTF8Encoding(false));
+   }
    var info=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"cmd.exe"),"/d /q /c \"set /p ZP_GATE= & call \"%ZP_PROFILE%\"\"") {
     UseShellExecute=false, CreateNoWindow=true, RedirectStandardInput=true, WorkingDirectory=Root
    };
-   info.EnvironmentVariables["ZP_PROFILE"]=profile;
+   info.EnvironmentVariables["ZP_PROFILE"]=actual;
    info.EnvironmentVariables["NO_UPDATE_CHECK"]="1";
    p=Process.Start(info);
    try {job.Add(p);} catch {if(!p.HasExited)p.Kill(); throw;}
@@ -165,7 +179,7 @@ sealed class Engine {
   return Process.GetProcessesByName("winws2").Any(p=>{using(p){try{return String.Equals(p.MainModule.FileName,exe,StringComparison.OrdinalIgnoreCase);}catch{return false;}}});
  }
  public async Task<bool> WaitReady(CancellationToken token) {
-  for(int n=0;n<20;n++) {await Task.Delay(200,token);if(Running()){await Task.Delay(300,token);return Running();}}
+  for(int n=0;n<40;n++) {await Task.Delay(100,token);if(Running()){await Task.Delay(150,token);return Running();}}
   return false;
  }
 }
@@ -173,36 +187,37 @@ sealed class PanelApp : Form {
  Color background=Color.FromArgb(17,21,32), surface=Color.FromArgb(27,34,49), muted=Color.FromArgb(163,176,197), mint=Color.FromArgb(99,230,190);
  readonly DataGridView grid=new DataGridView();
  readonly Label status=new Label(), ver=new Label();
- readonly Button check=new Button(), start=new Button(), stop=new Button(), download=new Button(), admin=new Button();
+ readonly Button quick=new Button(), check=new Button(), start=new Button(), stop=new Button(), download=new Button(), admin=new Button();
  readonly CheckBox automatic=new CheckBox();
  readonly System.Windows.Forms.Timer updates=new System.Windows.Forms.Timer(), heartbeat=new System.Windows.Forms.Timer();
  Engine engine, pending; Job live; CancellationTokenSource cancel; bool working, updating, closing;
  string lastReportTag;
+ static string LastProfile {get{return Path.Combine(Path.GetDirectoryName(Engine.Cache),"last-profile");}}
  static string Preference {get{return Path.Combine(Path.GetDirectoryName(Engine.Cache),"auto-off");}}
  static bool IsAdmin() {using(var id=WindowsIdentity.GetCurrent()) return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);}
  static void SetupButton(Button b,string text,Color color,Color foreground) {
-  b.Text=text;b.AutoSize=true;b.MinimumSize=new Size(110,36);b.FlatStyle=FlatStyle.Flat;b.FlatAppearance.BorderSize=0;
+  b.Text=text;b.AutoSize=true;b.MinimumSize=new Size(76,32);b.FlatStyle=FlatStyle.Flat;b.FlatAppearance.BorderSize=0;
   b.BackColor=color;b.ForeColor=foreground;b.Margin=new Padding(0,0,9,6);
  }
  Label Line(string name,float size,Color color) {return new Label{Text=name,AutoSize=true,Font=new Font("Segoe UI",size),ForeColor=color,Margin=new Padding(0,4,0,6)};}
  public PanelApp() {
-  Text="Zapret Panel 0.1.1"; StartPosition=FormStartPosition.CenterScreen; ClientSize=new Size(895,555); MinimumSize=new Size(760,500);
-  AutoScaleMode=AutoScaleMode.Font; Font=new Font("Segoe UI",10); BackColor=background; ForeColor=Color.WhiteSmoke;
-  var page=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(21,15,21,13),ColumnCount=1,RowCount=8};
+  Text="Zapret Panel 0.2.0"; StartPosition=FormStartPosition.CenterScreen; ClientSize=new Size(780,480); MinimumSize=new Size(620,395);
+  AutoScaleDimensions=new SizeF(96,96); AutoScaleMode=AutoScaleMode.Dpi; Font=new Font("Segoe UI",10); BackColor=background; ForeColor=Color.WhiteSmoke;
+  var page=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(15,9,15,9),ColumnCount=1,RowCount=8};
   page.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
   for(int i=0;i<8;i++)page.RowStyles.Add(new RowStyle(i==4?SizeType.Percent:SizeType.AutoSize,i==4?100:0));
   Controls.Add(page);
-  page.Controls.Add(Line("ZAPRET PANEL",23,mint),0,0);
+  page.Controls.Add(Line("ZAPRET PANEL",19,mint),0,0);
   page.Controls.Add(Line("Flowseal   ·   Проверка профилей в текущей сети",10,muted),0,1);
   ver.AutoSize=true;ver.Margin=new Padding(0,8,0,9);ver.ForeColor=muted;page.Controls.Add(ver,0,2);
   var tools=new FlowLayoutPanel{AutoSize=true,WrapContents=true,Dock=DockStyle.Fill,Margin=new Padding(0,2,0,5)};
-  SetupButton(check,"Проверить все ALT",mint,background);SetupButton(start,"Запустить",surface,Color.WhiteSmoke);
-  SetupButton(stop,"Остановить",surface,Color.WhiteSmoke);SetupButton(download,"Проверить обновления",surface,Color.WhiteSmoke);
-  SetupButton(admin,"Права администратора",surface,Color.WhiteSmoke);
-  tools.Controls.AddRange(new Control[]{check,start,stop,download,admin});page.Controls.Add(tools,0,3);
+  SetupButton(quick,"Найти ALT",mint,background);SetupButton(check,"Проверить все",surface,Color.WhiteSmoke);SetupButton(start,"Запустить",surface,Color.WhiteSmoke);
+  SetupButton(stop,"Остановить",surface,Color.WhiteSmoke);SetupButton(download,"Обновить",surface,Color.WhiteSmoke);
+  SetupButton(admin,"От администратора",surface,Color.WhiteSmoke);
+  tools.Controls.AddRange(new Control[]{quick,check,start,stop,download,admin});page.Controls.Add(tools,0,3);
   grid.Dock=DockStyle.Fill;grid.BackgroundColor=surface;grid.RowHeadersVisible=false;grid.AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.Fill;
   grid.ReadOnly=true;grid.AllowUserToAddRows=false;grid.AllowUserToDeleteRows=false;grid.AllowUserToResizeRows=false;grid.MultiSelect=false;
-  grid.SelectionMode=DataGridViewSelectionMode.FullRowSelect;grid.EnableHeadersVisualStyles=false;grid.RowTemplate.Height=28;
+  grid.SelectionMode=DataGridViewSelectionMode.FullRowSelect;grid.EnableHeadersVisualStyles=false;grid.RowTemplate.Height=25;
   grid.ColumnHeadersHeightSizeMode=DataGridViewColumnHeadersHeightSizeMode.DisableResizing;grid.ColumnHeadersHeight=34;
   grid.BorderStyle=BorderStyle.None;grid.GridColor=background;grid.DefaultCellStyle.BackColor=surface;grid.DefaultCellStyle.ForeColor=ForeColor;
   grid.DefaultCellStyle.SelectionBackColor=Color.FromArgb(53,72,98);grid.DefaultCellStyle.SelectionForeColor=Color.White;
@@ -213,7 +228,7 @@ sealed class PanelApp : Form {
   automatic.Margin=new Padding(0,9,0,4);page.Controls.Add(automatic,0,5);
   status.AutoSize=true;status.ForeColor=mint;status.MaximumSize=new Size(810,0);status.Margin=new Padding(0,3,0,4);page.Controls.Add(status,0,6);
   page.Controls.Add(Line("Проверяется HTTPS, не голос Discord и не воспроизведение YouTube. Службы и автозапуск не меняются.",9,muted),0,7);
-  check.Click+=async(s,e)=>await Scan();start.Click+=async(s,e)=>await StartSelected();
+  quick.Click+=async(s,e)=>await Scan(true);check.Click+=async(s,e)=>await Scan(false);start.Click+=async(s,e)=>await StartSelected();
   stop.Click+=(s,e)=>{if(cancel!=null){cancel.Cancel();status.Text="Останавливаю проверку…";}else{StopLive();status.Text="Профиль остановлен.";} RefreshButtons();};
   download.Click+=async(s,e)=>await Download(true);
   admin.Click+=(s,e)=>{try {Process.Start(new ProcessStartInfo(Application.ExecutablePath){UseShellExecute=true,Verb="runas"});Close();}catch(System.ComponentModel.Win32Exception){status.Text="Права администратора не выданы."; }};
@@ -229,7 +244,7 @@ sealed class PanelApp : Form {
  }
  void RefreshButtons() {
   bool enabled=engine!=null&&IsAdmin()&&!working;
-  check.Enabled=enabled&&live==null;start.Enabled=enabled&&live==null&&grid.CurrentRow!=null;
+  quick.Enabled=check.Enabled=enabled&&live==null;start.Enabled=enabled&&live==null&&grid.CurrentRow!=null;
   stop.Enabled=live!=null||cancel!=null;download.Enabled=!updating;admin.Visible=!IsAdmin();admin.Enabled=!working&&live==null;
   ver.Text=engine==null?"Движок не загружен":("Flowseal  "+engine.Tag+(pending==null?"":"   ·   Готово обновление "+pending.Tag));
  }
@@ -261,19 +276,22 @@ sealed class PanelApp : Form {
   }catch(Exception e){StopLive();status.Text=e.Message;}
   finally{working=false;Adopt();RefreshButtons();}
  }
- static string Probe(string url,CancellationToken cancel) {
+ static string Probe(string url,CancellationToken cancel,int timeout) {
   if(cancel.IsCancellationRequested)return "Отменено";
   try {
-   var req=(HttpWebRequest)WebRequest.Create(url);req.Timeout=4500;req.ReadWriteTimeout=4500;
+   var req=(HttpWebRequest)WebRequest.Create(url);req.Timeout=timeout;req.ReadWriteTimeout=timeout;
    req.Proxy=null;req.KeepAlive=false;req.AllowAutoRedirect=false;req.UserAgent="ZapretPanel/0.1";
    using(cancel.Register(()=>req.Abort()))using(var r=(HttpWebResponse)req.GetResponse()) return (int)r.StatusCode==200?"ОК":"HTTP "+(int)r.StatusCode;
   }catch(WebException e){using(var r=e.Response as HttpWebResponse){if(r!=null)return "HTTP "+(int)r.StatusCode;}return cancel.IsCancellationRequested?"Отменено":e.Status==WebExceptionStatus.Timeout?"Тайм-аут":"Нет связи";}
  }
- static async Task<string[]> Pair(CancellationToken t) {
-  return await Task.WhenAll(Task.Run(()=>Probe("https://discord.com/api/v10/gateway",t)),Task.Run(()=>Probe("https://www.youtube.com/generate_204",t)));
+ static async Task<string[]> Pair(CancellationToken t,int timeout) {
+  return await Task.WhenAll(Task.Run(()=>Probe("https://discord.com/api/v10/gateway",t,timeout)),Task.Run(()=>Probe("https://www.youtube.com/generate_204",t,timeout)));
  }
  static bool YouOk(string s) {return s=="HTTP 204";}
- async Task Scan() {
+ static string Preferred() {try{return File.Exists(LastProfile)?File.ReadAllText(LastProfile).Trim():"";}catch{return "";}}
+ static void Remember(string profile) {try{Directory.CreateDirectory(Path.GetDirectoryName(LastProfile));File.WriteAllText(LastProfile,profile);}catch(IOException){}catch(UnauthorizedAccessException){}}
+ static string SpeedLabel(int tested,int total,bool quick) {return (quick?"Быстрый поиск":"Полная проверка")+"  "+tested+"/"+total;}
+ async Task Scan(bool fast) {
   if(engine==null||live!=null||working)return;
   if(Engine.ExternalRunning()){status.Text="Уже есть активная копия Zapret. Останови её вручную перед тестом.";return;}
   working=true;cancel=new CancellationTokenSource();var t=cancel.Token;RefreshButtons();
@@ -281,39 +299,48 @@ sealed class PanelApp : Form {
   try {
    foreach(DataGridViewRow row in grid.Rows)for(int c=1;c<=3;c++){row.Cells[c].Value=c==3?"Не проверен":"—";row.Cells[c].Style.ForeColor=Color.Empty;}
    status.Text="Проверяю связь без профиля…";
-   var baseline=await Pair(t); t.ThrowIfCancellationRequested();
-   foreach(DataGridViewRow row in grid.Rows) {
+   var baseline=await Pair(t,fast?2000:4500); t.ThrowIfCancellationRequested();
+   int tested=0;
+   var previous=Preferred();
+   foreach(DataGridViewRow row in grid.Rows.Cast<DataGridViewRow>().OrderBy(x=>fast&&String.Equals((string)x.Cells[0].Value,previous,StringComparison.OrdinalIgnoreCase)?0:1)) {
+    tested++;
     t.ThrowIfCancellationRequested();string profile=(string)row.Cells[0].Value;
-    status.Text=String.Format("Проверка {0}/{1}: {2}",row.Index+1,grid.Rows.Count,profile);
+    status.Text=SpeedLabel(tested,grid.Rows.Count,fast)+": "+profile;
     try {
      using(var j=engine.Start(profile)) {
       if(!await engine.WaitReady(t)) {row.Cells[3].Value="Не запустился";continue;}
-      var res=await Pair(t); t.ThrowIfCancellationRequested();
+      var res=await Pair(t,fast?2000:4500); t.ThrowIfCancellationRequested();
       bool d=res[0]=="ОК", y=YouOk(res[1]);
-      if(d&&y){var repeat=await Pair(t);t.ThrowIfCancellationRequested();d=repeat[0]=="ОК";y=YouOk(repeat[1]);res=repeat;}
+      if(d&&y){var repeat=await Pair(t,fast?2600:4500);t.ThrowIfCancellationRequested();d=repeat[0]=="ОК";y=YouOk(repeat[1]);res=repeat;}
       row.Cells[1].Value=res[0];row.Cells[2].Value=y?"ОК":res[1];row.Cells[3].Value=d&&y?"2 из 2":d||y?"1 из 2":"0 из 2";
       if(d)row.Cells[1].Style.ForeColor=mint;if(y)row.Cells[2].Style.ForeColor=mint;
       int score=(d?1:0)+(y?1:0);
       if(score>best){best=score;winners.Clear();} if(score==best)winners.Add(row);
+      if(fast&&score==2){Remember(profile);break;}
      }
     }catch(InvalidOperationException){throw;}
-    if(!t.IsCancellationRequested)await Task.Delay(450);
+    for(int i=0;i<15&&engine.Running();i++)await Task.Delay(80,t);
+    if(engine.Running())throw new InvalidOperationException("Предыдущий профиль не завершился. Следующий не запущен.");
    }
    if(best>0) {
     foreach(var row in winners){row.Cells[3].Style.ForeColor=mint;if(best==2)row.Cells[3].Value="Оба доступны";}
     grid.CurrentCell=winners[0].Cells[0];
+    if(best==2)Remember((string)winners[0].Cells[0].Value);
    }
    lastReportTag=engine.Tag;
-   status.Text=(baseline[0]=="ОК"&&YouOk(baseline[1]))?"Оба адреса отвечали и без Zapret. Тест не доказал, что профиль нужен.":best>0?"Готово. Лучшие ответы подсвечены. Ни один профиль не оставлен включённым.":"Ни один профиль не прошёл проверку HTTPS.";
+   status.Text=(baseline[0]=="ОК"&&YouOk(baseline[1]))?"Оба адреса отвечали и без Zapret. Тест не доказал, что профиль нужен.":fast&&best==2?("Подходящий профиль найден. Проверено "+tested+" из "+grid.Rows.Count+". Он не оставлен включённым."):best>0?"Готово. Лучшие ответы подсвечены. Ни один профиль не оставлен включённым.":fast?"Быстрый поиск не нашёл профиль. Попробуй полную проверку с более длинным тайм-аутом.":"Ни один профиль не прошёл проверку HTTPS.";
   } catch(OperationCanceledException){status.Text="Проверка остановлена. Профиль не оставлен включённым.";}
   catch(Exception e){status.Text="Проверка остановлена: "+e.Message;}
   finally{cancel.Dispose();cancel=null;working=false;Adopt();RefreshButtons();}
  }
  public static void SelfTest() {
   using(var f=new PanelApp()) {
-   if(f.grid.Columns.Count!=4||f.check.Text!="Проверить все ALT"||f.start.Text!="Запустить")throw new Exception("UI");
+   using(var g=f.CreateGraphics()) { if(g.DpiX<96)throw new Exception("DPI"); Console.WriteLine("DPI="+g.DpiX); }
+   if(f.grid.Columns.Count!=4||f.check.Text!="Проверить все"||f.quick.Text!="Найти ALT"||f.start.Text!="Запустить")throw new Exception("UI");
    if(!YouOk("HTTP 204")||YouOk("HTTP 403"))throw new Exception("HTTPS classification");
    using(var j=new Job()){}
+   var launch="start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --dummy ^\r\n--arg";
+   if(Engine.QuietProfile(launch)!="start \"\" /b \"%BIN%winws2.exe\" --dummy ^\r\n--arg")throw new Exception("Quiet profile");
    var dto=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>("{\"assets\":[{\"name\":\"other.zip\"},{\"name\":\"zapret-discord-youtube-2.0.0.zip\",\"size\":123}]}");
    if(Convert.ToInt32(Engine.FindAsset(dto,"zapret-discord-youtube-2.0.0.zip")["size"])!=123)throw new Exception("Release JSON");
    var root=Path.Combine(Path.GetTempPath(),"ZapretPanel-test-"+Guid.NewGuid().ToString("N"));
