@@ -21,7 +21,24 @@ static class Program {
   ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
   Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
   if(args.Contains("--ui-preview")) { PanelApp.RenderPreview(Path.GetDirectoryName(Application.ExecutablePath)); return; }
-  if(args.Contains("--self-test")) { PanelApp.SelfTest(); return; }
+  if(args.Contains("--self-test")) { PanelUpdate.SelfTest(); PanelApp.SelfTest(); return; }
+  if(args.Contains("--verify-update-zip")){
+   var folder=Path.GetDirectoryName(Application.ExecutablePath);
+   var verified=Path.Combine(folder,"fixture-verified");
+   var test=new PanelUpdate.Release{Version=new Version(1,0,0,0),Size=21605409,Hash="f4ee3cace0bcc47cb3efd92dedb9efa07dd4e11ca9d0cc64e720ccedaa10e240"};
+   try{
+    PanelUpdate.VerifyZip(args[1],test);
+    PanelUpdate.Unpack(args[1],verified,test.Version);
+    test.Hash=new string('0',64);
+    try{PanelUpdate.VerifyZip(args[1],test);throw new Exception("Accepted incorrect SHA-256");}catch(InvalidDataException){}
+    var invalid=Path.Combine(folder,"fixture-invalid.zip");
+    using(var f=new FileStream(invalid,FileMode.CreateNew))using(var a=new ZipArchive(f,ZipArchiveMode.Create))
+      using(var part=a.CreateEntry("../unexpected.txt").Open())part.WriteByte(1);
+    try{PanelUpdate.Unpack(invalid,Path.Combine(folder,"invalid-target"),test.Version);throw new Exception("Accepted invalid archive entry");}catch(InvalidDataException){}
+    File.WriteAllText(Path.Combine(folder,"update-test.txt"),"Archive SHA-256, staged extraction, executable version and rejection checks passed.");
+   }catch(Exception e){File.WriteAllText(Path.Combine(folder,"update-test.txt"),e.ToString());Environment.ExitCode=1;}
+   return;
+  }
   if(args.Contains("--verify-download")) {
    string folder=Path.GetDirectoryName(Application.ExecutablePath);
    Engine.Cache=Path.Combine(folder,"verify-flowseal");
@@ -280,6 +297,104 @@ sealed class PowerButton : Button {
  }
 }
 
+
+static class PanelUpdate {
+ internal const string Repo="https://github.com/IvanSoulless/zapret-panel";
+ const long Limit=96*1024*1024;
+ internal sealed class Release {public Version Version;public string Url,Hash;public long Size;}
+ internal static Version Current {get{return typeof(PanelUpdate).Assembly.GetName().Version;}}
+ internal static Release Parse(Dictionary<string,object> dto,Version current){
+  if((bool)dto["draft"]||(bool)dto["prerelease"])throw new InvalidDataException("Стабильный релиз не найден.");
+  string tag=(string)dto["tag_name"];
+  if(!Regex.IsMatch(tag,@"\Av\d{1,4}\.\d{1,4}\.\d{1,4}\z"))throw new InvalidDataException("Неизвестный тег релиза.");
+  var v=new Version(tag.Substring(1)+".0");
+  if(v<=current)return null;
+  string name="ZapretPanel-"+v.ToString(3)+"-windows-x64.zip";
+  var asset=Engine.FindAsset(dto,name);
+  string url=Repo+"/releases/download/"+tag+"/"+name;
+  long size=Convert.ToInt64(asset["size"]);
+  string digest=asset["digest"] as string;
+  if((string)asset["browser_download_url"]!=url||digest==null||!Regex.IsMatch(digest,@"\Asha256:[a-f0-9]{64}\z",RegexOptions.IgnoreCase)||size<1||size>Limit)
+   throw new InvalidDataException("Не удалось подтвердить адрес или SHA-256 архива.");
+  return new Release{Version=v,Url=url,Hash=digest.Substring(7),Size=size};
+ }
+ internal static Release Check() {
+  using(var w=Engine.Client()){
+   string json=w.DownloadString("https://api.github.com/repos/IvanSoulless/zapret-panel/releases/latest");
+   return Parse(new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(json),Current);
+  }
+ }
+ static readonly string[] Expected={"ZapretPanel.exe","Инструкция.txt","Telegram/LICENSE.txt","Telegram/TgWsProxy_windows.exe"};
+ static void CopyBounded(Stream source,Stream target,long max,Action<int> onPercent=null) {
+  byte[] buf=new byte[65536];long total=0;int last=-1,n;
+  while((n=source.Read(buf,0,buf.Length))!=0){
+   total+=n;if(total>max)throw new InvalidDataException("Файл больше ожидаемого.");
+   target.Write(buf,0,n);
+   if(onPercent!=null){int progress=(int)(100*total/max);if(progress!=last){last=progress;onPercent(progress);}}
+  }
+  if(total!=max)throw new InvalidDataException("Файл загружен не полностью.");
+ }
+ internal static void VerifyZip(string file,Release release){
+  if(new FileInfo(file).Length!=release.Size)throw new InvalidDataException("Размер архива не совпал.");
+  using(var hash=SHA256.Create())using(var stream=File.OpenRead(file)){
+   string actual=BitConverter.ToString(hash.ComputeHash(stream)).Replace("-","");
+   if(!String.Equals(actual,release.Hash,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("SHA-256 архива не совпала.");
+  }
+ }
+ internal static void Unpack(string file,string target,Version version) {
+  using(var stream=File.OpenRead(file))using(var zip=new ZipArchive(stream,ZipArchiveMode.Read)){
+   var map=new Dictionary<string,ZipArchiveEntry>(StringComparer.Ordinal);long bytes=0;
+   foreach(var entry in zip.Entries){
+    string name=entry.FullName.Replace('\\','/');
+    if(!Expected.Contains(name)||map.ContainsKey(name)||entry.Length<1||entry.Length>Limit-bytes)
+     throw new InvalidDataException("Неожиданный файл в архиве обновления.");
+    bytes+=entry.Length;map.Add(name,entry);
+   }
+   if(map.Count!=Expected.Length)throw new InvalidDataException("Контрольный набор обновления неполный.");
+   Directory.CreateDirectory(Path.Combine(target,"Telegram"));
+   foreach(var pair in map){
+    using(var input=pair.Value.Open())
+    using(var output=new FileStream(Path.Combine(target,pair.Key.Replace('/',Path.DirectorySeparatorChar)),FileMode.CreateNew,FileAccess.Write,FileShare.None))
+      CopyBounded(input,output,pair.Value.Length);
+   }
+  }
+  var info=FileVersionInfo.GetVersionInfo(Path.Combine(target,"ZapretPanel.exe"));
+  if(info.ProductName!="Zapret Panel"||info.FileMajorPart!=version.Major||info.FileMinorPart!=version.Minor||
+     info.FileBuildPart!=version.Build||info.FilePrivatePart!=0)throw new InvalidDataException("Версия файла не совпала с тегом.");
+ }
+ internal static string Install(Release release,Action<int> onPercent){
+  var root=Path.Combine(Path.GetDirectoryName(Engine.Cache),"Versions");
+  Directory.CreateDirectory(root);
+  var temp=Path.Combine(root,"staging-"+Guid.NewGuid().ToString("N"));
+  Directory.CreateDirectory(temp);
+  var zip=Path.Combine(temp,"archive.zip");
+  try{
+   string body=Path.Combine(temp,"package");
+   using(var w=Engine.Client())using(var stream=w.OpenRead(release.Url))
+    using(var f=new FileStream(zip,FileMode.CreateNew,FileAccess.Write,FileShare.None))CopyBounded(stream,f,release.Size,onPercent);
+   VerifyZip(zip,release);Unpack(zip,body,release.Version);
+   var dest=Path.Combine(root,release.Version.ToString(3)+"-"+Guid.NewGuid().ToString("N").Substring(0,8));
+   Directory.Move(body,dest);
+   return Path.Combine(dest,"ZapretPanel.exe");
+  }finally{
+   foreach(string path in Expected.Select(name=>Path.Combine(temp,"package",name.Replace('/',Path.DirectorySeparatorChar))).Concat(new[]{zip}))
+    try{if(File.Exists(path))File.Delete(path);}catch(IOException){}catch(UnauthorizedAccessException){}
+   foreach(string path in new[]{Path.Combine(temp,"package","Telegram"),Path.Combine(temp,"package"),temp})
+    try{if(Directory.Exists(path))Directory.Delete(path);}catch(IOException){}catch(UnauthorizedAccessException){}
+  }
+ }
+ internal static void SelfTest() {
+  const string hash="0000000000000000000000000000000000000000000000000000000000000000";
+  var v=new Version(1,0,1,0); var name="ZapretPanel-1.0.2-windows-x64.zip";
+  var asset=new Dictionary<string,object>{{"name",name},{"digest","sha256:"+hash},{"size",42},{"browser_download_url",Repo+"/releases/download/v1.0.2/"+name}};
+  var dto=new Dictionary<string,object>{{"tag_name","v1.0.2"},{"draft",false},{"prerelease",false},{"assets",new[]{asset}}};
+  if(Parse(dto,v).Version.ToString(3)!="1.0.2"||Parse(dto,new Version(1,0,2,0))!=null||Parse(dto,new Version(2,0,0,0))!=null)
+   throw new Exception("Update version comparison");
+  asset["browser_download_url"]="https://example.invalid/"+name;
+  try{Parse(dto,v);throw new Exception("Accepted untrusted update URL");}catch(InvalidDataException){}
+ }
+}
+
 sealed class QuietButton : Button {
  public Color DisabledText, DisabledBack, Edge;
  protected override void OnPaint(PaintEventArgs e) {
@@ -293,6 +408,8 @@ sealed class PanelApp : Form {
  Color background=Color.FromArgb(17,21,32), surface=Color.FromArgb(27,34,49), muted=Color.FromArgb(163,176,197), mint=Color.FromArgb(99,230,190);
  readonly DataGridView grid=new DataGridView();
  readonly Label status=new Label(), ver=new Label();
+ readonly Button appUpdate=new QuietButton();
+ bool appUpdating;
  readonly Button check=new QuietButton(), start=new QuietButton(), stop=new QuietButton(), download=new QuietButton(), admin=new QuietButton();
  readonly CheckBox automatic=new CheckBox();
  readonly System.Windows.Forms.Timer updates=new System.Windows.Forms.Timer(), heartbeat=new System.Windows.Forms.Timer();
@@ -376,7 +493,7 @@ sealed class PanelApp : Form {
   BackColor=background;ForeColor=ink;hero.BackColor=surface;
   headline.ForeColor=proxyTitle.ForeColor=ink;CaptionTheme();proxyCard.BackColor=surface;proxyNote.ForeColor=muted;subtitle.ForeColor=themeCaption.ForeColor=ver.ForeColor=status.ForeColor=muted;
   automatic.ForeColor=autoSwitch.ForeColor=ink;theme.BackColor=surface;theme.ForeColor=ink;
-  foreach(Button b in new[]{details,again,fastAll,refresh,telegram,connectTelegram,copyReport,check,start,stop,download,admin})ThemeButton(b,b==fastAll||(b==telegram&&proxyReady));
+  foreach(Button b in new[]{details,again,fastAll,refresh,telegram,connectTelegram,copyReport,appUpdate,check,start,stop,download,admin})ThemeButton(b,b==fastAll||(b==telegram&&proxyReady));
   profiles.BackColor=surface;profiles.ForeColor=ink;actionHint.ForeColor=healthy;
   UpdateChips();
   grid.BackgroundColor=surface;grid.GridColor=background;grid.DefaultCellStyle.BackColor=surface;
@@ -397,7 +514,7 @@ sealed class PanelApp : Form {
  }
  public PanelApp(bool demo=false) {
   preview=demo;
-  Text="Zapret Panel · 1.0.0";StartPosition=FormStartPosition.CenterScreen;
+  Text="Zapret Panel · 1.0.1";StartPosition=FormStartPosition.CenterScreen;
   AutoScaleDimensions=new SizeF(96,96);AutoScaleMode=AutoScaleMode.Dpi;Font=new Font("Segoe UI",10);
   MinimumSize=new Size(420,420);
   page.Dock=DockStyle.Fill;page.Padding=new Padding(16,12,16,12);page.ColumnCount=1;page.RowCount=6;
@@ -459,8 +576,14 @@ sealed class PanelApp : Form {
   tip.SetToolTip(fastAll,"Один проход по всем профилям. Discord и YouTube проверяются параллельно для каждого профиля.");
   tip.SetToolTip(discordChip,"Время до ответа HTTPS; не голосовой пинг.");
   tip.SetToolTip(youtubeChip,"Время до ответа HTTPS; не проверка воспроизведения видео.");
-  status.AutoSize=true;status.Margin=new Padding(0,2,0,5);status.MaximumSize=new Size(Px(568),0);page.Controls.Add(status,0,4);
-  Resize+=(sender,args)=>status.MaximumSize=new Size(Math.Max(180,ClientSize.Width-Px(40)),0);
+  var footer=new TableLayoutPanel{AutoSize=true,Dock=DockStyle.Fill,ColumnCount=2,Margin=new Padding(0)};
+  footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+  status.AutoSize=true;status.Margin=new Padding(0,5,0,5);status.Anchor=AnchorStyles.Left;footer.Controls.Add(status,0,0);
+  SetupButton(appUpdate,"Обновить приложение",surface,ink);appUpdate.Margin=new Padding(7,0,0,0);
+  footer.Controls.Add(appUpdate,1,0);page.Controls.Add(footer,0,4);
+  Resize+=(sender,args)=>status.MaximumSize=new Size(Math.Max(Px(170),ClientSize.Width-Px(255)),0);
+  tip.SetToolTip(appUpdate,"Проверить новый релиз Zapret Panel. Не обновляет движок Flowseal.");
+  appUpdate.Click+=async(s,e)=>await UpdatePanel();
   drawer.Dock=DockStyle.Fill;drawer.ColumnCount=1;drawer.RowCount=4;drawer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
   drawer.RowStyles.Add(new RowStyle(SizeType.AutoSize));drawer.RowStyles.Add(new RowStyle(SizeType.Percent,100));
   drawer.RowStyles.Add(new RowStyle(SizeType.AutoSize));drawer.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -469,7 +592,7 @@ sealed class PanelApp : Form {
   SetupButton(stop,"Остановить",surface,ink);SetupButton(download,"Обновить Flowseal",surface,ink);SetupButton(admin,"От администратора",surface,ink);
   SetupButton(copyReport,"Копировать отчёт",surface,ink);
   copyReport.Click+=(s,e)=>{
-   var report=new StringBuilder("Zapret Panel 1.0.0").AppendLine().AppendLine(ver.Text).AppendLine(discordChip.Text+" · "+youtubeChip.Text);
+   var report=new StringBuilder("Zapret Panel 1.0.1").AppendLine().AppendLine(ver.Text).AppendLine(discordChip.Text+" · "+youtubeChip.Text);
    foreach(DataGridViewRow row in grid.Rows)
     report.AppendLine(String.Join(" | ",new[]{NameOf(Convert.ToString(row.Cells[0].Value)),Convert.ToString(row.Cells[1].Value),Convert.ToString(row.Cells[2].Value),Convert.ToString(row.Cells[3].Value)}));
    try{Clipboard.SetText(report.ToString());status.Text="Отчёт скопирован. Путей и настроек прокси в нём нет.";}catch{status.Text="Буфер обмена занят. Попробуй ещё раз.";}
@@ -517,7 +640,7 @@ sealed class PanelApp : Form {
   heartbeat.Interval=1200;heartbeat.Tick+=(s,e)=>{if(live!=null&&!working&&!recovering&&engine!=null&&!engine.Running()){if(autoSwitch.Checked&&gate.SeenHealthy&&DateTime.UtcNow>=retryAfter){BeginInvoke(new Action(async()=>await Recover()));}else{StopLive();status.Text="Процесс профиля завершился.";RefreshButtons();}}};if(!preview)heartbeat.Start();
   monitor.Interval=30000;monitor.Tick+=async(s,e)=>{if(autoSwitch.Checked)await RefreshNetwork(true);};if(!preview)monitor.Start();
   proxyWatch.Interval=1000;proxyWatch.Tick+=(s,e)=>{if(!telegramBusy&&proxyReady&&!ProxyAlive()){StopProxy();proxyNote.Text="Прокси завершился";RefreshButtons();}};if(!preview)proxyWatch.Start();
-  FormClosing+=(s,e)=>{if(working||recovering){e.Cancel=true;if(recovering)abortRecovery=true;if(cancel!=null)cancel.Cancel();status.Text="Останавливаю текущую операцию. Затем закрой окно.";return;}closing=true;StopProxy();StopLive();};
+  FormClosing+=(s,e)=>{if(appUpdating){e.Cancel=true;return;}if(working||recovering){e.Cancel=true;if(recovering)abortRecovery=true;if(cancel!=null)cancel.Cancel();status.Text="Останавливаю текущую операцию. Затем закрой окно.";return;}closing=true;StopProxy();StopLive();};
   Activated+=(s,e)=>{if(theme.SelectedIndex==0&&dark!=SystemDark())ApplyTheme();};
   RefreshButtons();
  }
@@ -545,11 +668,13 @@ sealed class PanelApp : Form {
   progress.Visible=working||updating;
   again.Enabled=fastAll.Enabled=engine!=null&&IsAdmin()&&!working&&live==null;
   profiles.Enabled=!working&&!recovering&&live==null;
-  telegram.Enabled=!telegramBusy&&!preview;
+  appUpdate.Enabled=!appUpdating&&!working&&!recovering&&!preview;
+  telegram.Enabled=!telegramBusy&&!preview&&!appUpdating;
+  if(appUpdating){primary.Enabled=false;again.Enabled=false;fastAll.Enabled=false;admin.Enabled=false;check.Enabled=false;start.Enabled=false;}
   telegram.Text=telegramBusy?"Запуск…":proxyReady?"Выключить":"Включить";
   connectTelegram.Enabled=proxyReady&&!telegramBusy;ThemeButton(telegram,proxyReady);
   refresh.Enabled=live!=null&&!working&&!refreshing&&!recovering;
-  primary.Enabled=!preview&&(!recovering||cancel!=null)&&(!working||cancel!=null)&&!(updating&&engine==null);
+  primary.Enabled=!preview&&!appUpdating&&(!recovering||cancel!=null)&&(!working||cancel!=null)&&!(updating&&engine==null);
   if(cancel!=null){headline.Text="Идёт проверка";subtitle.Text="Профили проверяются по одному. Ничего не включится само.";primary.Text="Отменить проверку";}
   else if(working){headline.Text="Запуск профиля…";subtitle.Text="Жду запуска Flowseal.";primary.Text="Запуск…";}
   else if(live!=null){headline.Text="Активен "+NameOf(activeProfile);subtitle.Text="Закрытие окна остановит профиль.";primary.Text="Остановить";}
@@ -645,6 +770,24 @@ sealed class PanelApp : Form {
  static string SpeedLabel(int tested,int total,bool quick) {return (quick?"Быстрый поиск":"Полная проверка")+"  "+tested+"/"+total;}
 
 
+ async Task UpdatePanel(){
+  if(appUpdating||closing||preview)return;
+  if(IsAdmin()){MessageBox.Show(this,"Для обновления открой панель без прав администратора.","Обновление приложения");return;}
+  if(live!=null||cancel!=null||proxyReady||telegramBusy||recovering||working){
+   MessageBox.Show(this,"Останови текущую проверку, активный профиль и локальный Telegram-прокси перед обновлением.","Обновление приложения");return;
+  }
+  appUpdating=true;appUpdate.Text="Проверяю…";RefreshButtons();
+  try{
+   var release=await Task.Run(()=>PanelUpdate.Check());
+   if(release==null){status.Text="Установлена последняя версия.";return;}
+   if(MessageBox.Show(this,"Доступна версия "+release.Version.ToString(3)+". Скачать и запустить её? Текущая копия останется.","Обновление Zapret Panel",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+   IProgress<int> progressUpdate=new Progress<int>(p=>{if(appUpdating)appUpdate.Text="Загрузка "+p+" %";});
+   var next=await Task.Run(()=>PanelUpdate.Install(release,p=>progressUpdate.Report(p)));
+   Process.Start(new ProcessStartInfo(next){UseShellExecute=true,WorkingDirectory=Path.GetDirectoryName(next)});
+   appUpdating=false;Close();
+  }catch(Exception e){MessageBox.Show(this,e.Message,"Обновление не выполнено",MessageBoxButtons.OK,MessageBoxIcon.Warning);}
+  finally{appUpdating=false;if(!closing&&!IsDisposed){appUpdate.Text="Обновить приложение";RefreshButtons();}}
+ }
  bool ProxyAlive() {try{return proxyProcess!=null&&!proxyProcess.HasExited;}catch{return false;}}
  void StopProxy() {
   proxyReady=false;proxyLink=null;
