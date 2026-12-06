@@ -56,7 +56,38 @@ static class Program {
    catch(Exception e){File.WriteAllText(Path.Combine(folder,"verify-telegram.txt"),e.ToString());Environment.ExitCode=1;}
    return;
   }
-  Application.Run(new PanelApp());
+
+  string bridge=null;
+  var arg=args.FirstOrDefault(x=>x.StartsWith("--update-bridge=",StringComparison.Ordinal));
+  if(arg!=null){
+   string id=arg.Substring("--update-bridge=".Length);
+   if(Regex.IsMatch(id,@"\A[a-f0-9]{32}\z"))bridge=StartupBridge.Prefix+id;
+  }
+  bool oneClickUpdate=args.Contains("--check-update");
+  if(!args.Contains("--no-admin")&&arg==null&&!StartupBridge.IsAdmin()&&StartupBridge.TryElevated())return;
+  Application.Run(new PanelApp(updateBridge:bridge,updateOnShow:oneClickUpdate));
+ }
+}
+static class StartupBridge {
+ internal const string Prefix=@"Local\ZapretPanel-Update-";
+ internal static bool IsAdmin() {
+  using(var identity=WindowsIdentity.GetCurrent())
+   return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+ }
+ internal static bool TryElevated(){
+  var nonce=Guid.NewGuid().ToString("N");
+  using(var signal=new EventWaitHandle(false,EventResetMode.AutoReset,Prefix+nonce)){
+   Process child;
+   try{child=Process.Start(new ProcessStartInfo(Application.ExecutablePath,"--update-bridge="+nonce){UseShellExecute=true,Verb="runas",WorkingDirectory=Path.GetDirectoryName(Application.ExecutablePath)});}
+   catch(System.ComponentModel.Win32Exception){return false;}
+   if(child==null)return false;
+   using(child)child.WaitForExit();
+   if(signal.WaitOne(0)){
+    try{Process.Start(new ProcessStartInfo(Application.ExecutablePath,"--no-admin --check-update"){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(Application.ExecutablePath)});}
+    catch(System.ComponentModel.Win32Exception e){MessageBox.Show(e.Message,"Не удалось открыть обновление");}
+   }
+   return true;
+  }
  }
 }
 sealed class Job : IDisposable {
@@ -417,7 +448,7 @@ sealed class PanelApp : Form {
  string lastReportTag;
  static string LastProfile {get{return Path.Combine(Path.GetDirectoryName(Engine.Cache),"last-profile");}}
  static string Preference {get{return Path.Combine(Path.GetDirectoryName(Engine.Cache),"auto-off");}}
- static bool IsAdmin() {using(var id=WindowsIdentity.GetCurrent()) return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);}
+ static bool IsAdmin(){return StartupBridge.IsAdmin();}
  static void SetupButton(Button b,string text,Color color,Color foreground) {
   b.Text=text;b.AutoSize=true;b.MinimumSize=new Size(76,32);b.FlatStyle=FlatStyle.Flat;b.FlatAppearance.BorderSize=0;
   b.BackColor=color;b.ForeColor=foreground;b.Margin=new Padding(0,0,9,6);
@@ -450,6 +481,36 @@ sealed class PanelApp : Form {
  readonly FlowLayoutPanel mainActions=new FlowLayoutPanel(), tools=new FlowLayoutPanel();
  readonly ProgressBar progress=new ProgressBar();
  readonly bool preview;
+ readonly string updateBridge;
+ NotifyIcon tray;
+ ContextMenuStrip trayMenu;
+ Icon ownIcon;
+ bool exitRequested, trayNotified;
+ void RestoreWindow(){
+  if(!Visible)Show();
+  WindowState=FormWindowState.Normal;Activate();
+ }
+ void CloseWindow(){exitRequested=true;Close();}
+ void InitTray(){
+  ownIcon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+  if(ownIcon!=null)Icon=ownIcon;
+  trayMenu=new ContextMenuStrip();
+  trayMenu.Items.Add("Открыть Zapret Panel",null,(s,e)=>RestoreWindow());
+  trayMenu.Items.Add(new ToolStripSeparator());
+  trayMenu.Items.Add("Выход",null,async(s,e)=>{
+   if(exitRequested||appUpdating){RestoreWindow();return;}
+   exitRequested=true;
+   if(working||recovering){RestoreWindow();StopAction();while((working||recovering)&&!IsDisposed)await Task.Delay(150);}
+   if(!IsDisposed)Close();
+  });
+  tray=new NotifyIcon{Icon=Icon??SystemIcons.Application,Text="Zapret Panel",ContextMenuStrip=trayMenu,Visible=true};
+  tray.MouseDoubleClick+=(s,e)=>{if(e.Button==MouseButtons.Left)RestoreWindow();};
+  FormClosed+=(s,e)=>{
+   if(tray!=null){tray.Visible=false;tray.Dispose();}
+   if(trayMenu!=null)trayMenu.Dispose();
+   if(ownIcon!=null)ownIcon.Dispose();
+  };
+ }
  bool expanded, dark;
  string recommendation, activeProfile;
  Color ink, selection, accentInk, border, healthy, error;
@@ -512,9 +573,9 @@ sealed class PanelApp : Form {
   // Keep the entire expanded window on the current screen.
   if(Visible)Location=new Point(Math.Max(room.Left,Math.Min(Left,room.Right-Width)),Math.Max(room.Top,Math.Min(Top,room.Bottom-Height)));
  }
- public PanelApp(bool demo=false) {
-  preview=demo;
-  Text="Zapret Panel · 1.0.1";StartPosition=FormStartPosition.CenterScreen;
+ public PanelApp(bool demo=false,string updateBridge=null,bool updateOnShow=false) {
+  preview=demo;this.updateBridge=updateBridge;
+  Text="Zapret Panel · 1.0.2";StartPosition=FormStartPosition.CenterScreen;
   AutoScaleDimensions=new SizeF(96,96);AutoScaleMode=AutoScaleMode.Dpi;Font=new Font("Segoe UI",10);
   MinimumSize=new Size(420,420);
   page.Dock=DockStyle.Fill;page.Padding=new Padding(16,12,16,12);page.ColumnCount=1;page.RowCount=6;
@@ -592,7 +653,7 @@ sealed class PanelApp : Form {
   SetupButton(stop,"Остановить",surface,ink);SetupButton(download,"Обновить Flowseal",surface,ink);SetupButton(admin,"От администратора",surface,ink);
   SetupButton(copyReport,"Копировать отчёт",surface,ink);
   copyReport.Click+=(s,e)=>{
-   var report=new StringBuilder("Zapret Panel 1.0.1").AppendLine().AppendLine(ver.Text).AppendLine(discordChip.Text+" · "+youtubeChip.Text);
+   var report=new StringBuilder("Zapret Panel 1.0.2").AppendLine().AppendLine(ver.Text).AppendLine(discordChip.Text+" · "+youtubeChip.Text);
    foreach(DataGridViewRow row in grid.Rows)
     report.AppendLine(String.Join(" | ",new[]{NameOf(Convert.ToString(row.Cells[0].Value)),Convert.ToString(row.Cells[1].Value),Convert.ToString(row.Cells[2].Value),Convert.ToString(row.Cells[3].Value)}));
    try{Clipboard.SetText(report.ToString());status.Text="Отчёт скопирован. Путей и настроек прокси в нём нет.";}catch{status.Text="Буфер обмена занят. Попробуй ещё раз.";}
@@ -635,12 +696,27 @@ sealed class PanelApp : Form {
   grid.SelectionChanged+=(s,e)=>RefreshButtons();
   engine=preview?null:Engine.ReadCache();Populate();
   status.Text=engine==null?"": "Выбери профиль или запусти проверку.";
-  Shown+=async(s,e)=>{SetDetails(false);if(automatic.Checked&&!preview) await Download(false);};
+  if(!preview)InitTray();
+  Shown+=async(s,e)=>{
+   SetDetails(false);
+   if(updateOnShow&&!preview){await UpdatePanel();return;}
+   if(automatic.Checked&&!preview)await Download(false);
+  };
   updates.Interval=6*60*60*1000;updates.Tick+=async(s,e)=>{if(automatic.Checked)await Download(false);};if(!preview)updates.Start();
   heartbeat.Interval=1200;heartbeat.Tick+=(s,e)=>{if(live!=null&&!working&&!recovering&&engine!=null&&!engine.Running()){if(autoSwitch.Checked&&gate.SeenHealthy&&DateTime.UtcNow>=retryAfter){BeginInvoke(new Action(async()=>await Recover()));}else{StopLive();status.Text="Процесс профиля завершился.";RefreshButtons();}}};if(!preview)heartbeat.Start();
   monitor.Interval=30000;monitor.Tick+=async(s,e)=>{if(autoSwitch.Checked)await RefreshNetwork(true);};if(!preview)monitor.Start();
   proxyWatch.Interval=1000;proxyWatch.Tick+=(s,e)=>{if(!telegramBusy&&proxyReady&&!ProxyAlive()){StopProxy();proxyNote.Text="Прокси завершился";RefreshButtons();}};if(!preview)proxyWatch.Start();
-  FormClosing+=(s,e)=>{if(appUpdating){e.Cancel=true;return;}if(working||recovering){e.Cancel=true;if(recovering)abortRecovery=true;if(cancel!=null)cancel.Cancel();status.Text="Останавливаю текущую операцию. Затем закрой окно.";return;}closing=true;StopProxy();StopLive();};
+  FormClosing+=(s,e)=>{
+   if(!preview&&!exitRequested&&e.CloseReason==CloseReason.UserClosing&&tray!=null){
+    e.Cancel=true;Hide();
+    if(!trayNotified){trayNotified=true;tray.ShowBalloonTip(2200,"Zapret Panel","Панель остаётся у часов. Чтобы остановить её, выбери «Выход».",ToolTipIcon.Info);}
+    return;
+   }
+   if(e.CloseReason==CloseReason.UserClosing&&(appUpdating||working||recovering)){
+    e.Cancel=true;if(recovering)abortRecovery=true;if(cancel!=null)cancel.Cancel();return;
+   }
+   closing=true;StopProxy();StopLive();
+  };
   Activated+=(s,e)=>{if(theme.SelectedIndex==0&&dark!=SystemDark())ApplyTheme();};
   RefreshButtons();
  }
@@ -651,7 +727,11 @@ sealed class PanelApp : Form {
   return p=="general"?"General":p;
  }
  void Elevate() {
-  try {Process.Start(new ProcessStartInfo(Application.ExecutablePath){UseShellExecute=true,Verb="runas"});Close();}
+  try {
+   if(proxyReady||telegramBusy||appUpdating){status.Text="Останови прокси или дождись обновления перед перезапуском.";return;}
+   Process.Start(new ProcessStartInfo(Application.ExecutablePath){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(Application.ExecutablePath)});
+   CloseWindow();
+  }
   catch(System.ComponentModel.Win32Exception){status.Text="Права администратора не выданы.";}
  }
  void StopAction() {
@@ -677,7 +757,7 @@ sealed class PanelApp : Form {
   primary.Enabled=!preview&&!appUpdating&&(!recovering||cancel!=null)&&(!working||cancel!=null)&&!(updating&&engine==null);
   if(cancel!=null){headline.Text="Идёт проверка";subtitle.Text="Профили проверяются по одному. Ничего не включится само.";primary.Text="Отменить проверку";}
   else if(working){headline.Text="Запуск профиля…";subtitle.Text="Жду запуска Flowseal.";primary.Text="Запуск…";}
-  else if(live!=null){headline.Text="Активен "+NameOf(activeProfile);subtitle.Text="Закрытие окна остановит профиль.";primary.Text="Остановить";}
+  else if(live!=null){headline.Text="Активен "+NameOf(activeProfile);subtitle.Text="Крестик свернёт окно в трей. Профиль продолжит работу.";primary.Text="Остановить";}
   else if(engine==null){headline.Text="Flowseal не загружен";subtitle.Text="Движок скачивается из официального релиза Flowseal.";primary.Text=updating?"Загрузка…":"Загрузить Flowseal";}
   else if(!IsAdmin()&&!preview){headline.Text="Выключено";subtitle.Text="Для поиска и запуска Windows запросит права администратора.";primary.Text="Разрешить запуск";}
   else if(recommendation!=null){headline.Text="Найден "+NameOf(recommendation);subtitle.Text="Оба HTTPS-адреса ответили. Профиль пока выключен.";primary.Text="Включить "+NameOf(recommendation);}
@@ -772,9 +852,15 @@ sealed class PanelApp : Form {
 
  async Task UpdatePanel(){
   if(appUpdating||closing||preview)return;
-  if(IsAdmin()){MessageBox.Show(this,"Для обновления открой панель без прав администратора.","Обновление приложения");return;}
   if(live!=null||cancel!=null||proxyReady||telegramBusy||recovering||working){
    MessageBox.Show(this,"Останови текущую проверку, активный профиль и локальный Telegram-прокси перед обновлением.","Обновление приложения");return;
+  }
+  if(IsAdmin()){
+   if(updateBridge==null){MessageBox.Show(this,"Закрой панель через «Выход» в трее и запусти её обычным двойным щелчком, не через «Запуск от имени администратора».","Обновление приложения");return;}
+   if(MessageBox.Show(this,"Для проверки обновления панель перезапустится без прав администратора. Продолжить?","Обновление приложения",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+   try{using(var signal=EventWaitHandle.OpenExisting(updateBridge))signal.Set();CloseWindow();}
+   catch(Exception e){MessageBox.Show(this,e.Message,"Не удалось открыть обновление");}
+   return;
   }
   appUpdating=true;appUpdate.Text="Проверяю…";RefreshButtons();
   try{
@@ -784,7 +870,7 @@ sealed class PanelApp : Form {
    IProgress<int> progressUpdate=new Progress<int>(p=>{if(appUpdating)appUpdate.Text="Загрузка "+p+" %";});
    var next=await Task.Run(()=>PanelUpdate.Install(release,p=>progressUpdate.Report(p)));
    Process.Start(new ProcessStartInfo(next){UseShellExecute=true,WorkingDirectory=Path.GetDirectoryName(next)});
-   appUpdating=false;Close();
+   appUpdating=false;CloseWindow();
   }catch(Exception e){MessageBox.Show(this,e.Message,"Обновление не выполнено",MessageBoxButtons.OK,MessageBoxIcon.Warning);}
   finally{appUpdating=false;if(!closing&&!IsDisposed){appUpdate.Text="Обновить приложение";RefreshButtons();}}
  }
