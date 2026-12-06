@@ -10,12 +10,12 @@ using System.Security.Principal;
 using System.Windows.Forms;
 [assembly:AssemblyTitle("Zapret Panel - single-file launcher")]
 [assembly:AssemblyProduct("Zapret Panel Launcher")]
-[assembly:AssemblyVersion("1.0.4.0")]
-[assembly:AssemblyFileVersion("1.0.4.0")]
+[assembly:AssemblyVersion("1.0.0.0")]
+[assembly:AssemblyFileVersion("1.0.0.0")]
 static class BundleLauncher {
  const string BundleName="ZapretPanel.Package";
- const string Version="1.0.4";
- const string BundleHash="952edde6ead7826fceb88d73affb47f7845cee40e01e8a0a8bc1e0c2f2aff3c1";
+ const string Version="1.0.0";
+ const string BundleHash="9a10d764620695dc9583814b89d68e3fdb95e878e68f24ba65e7a30ad2785d4f";
  static readonly string[] Names={"ZapretPanel.exe","Инструкция.txt","Telegram/LICENSE.txt","Telegram/TgWsProxy_windows.exe"};
  static string Local(string folder,string entry){return Path.Combine(folder,entry.Replace('/',Path.DirectorySeparatorChar));}
  static string Hash(Stream stream){using(var h=SHA256.Create())return BitConverter.ToString(h.ComputeHash(stream)).Replace("-","").ToLowerInvariant();}
