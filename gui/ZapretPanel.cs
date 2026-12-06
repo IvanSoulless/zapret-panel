@@ -64,6 +64,10 @@ static class Program {
    if(Regex.IsMatch(id,@"\A[a-f0-9]{32}\z"))bridge=StartupBridge.Prefix+id;
   }
   bool oneClickUpdate=args.Contains("--check-update");
+  if(oneClickUpdate&&StartupBridge.IsAdmin()){
+   MessageBox.Show("Windows не запустила модуль обновления без повышенных прав. Открой панель обычным двойным щелчком.","Обновление приложения");
+   return;
+  }
   if(!args.Contains("--no-admin")&&arg==null&&!StartupBridge.IsAdmin()&&StartupBridge.TryElevated())return;
   Application.Run(new PanelApp(updateBridge:bridge,updateOnShow:oneClickUpdate));
  }
@@ -73,6 +77,18 @@ static class StartupBridge {
  internal static bool IsAdmin() {
   using(var identity=WindowsIdentity.GetCurrent())
    return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+ }
+ internal static void OpenUpdateFromDesktop(){
+  // Ask the user's desktop shell to open the updater without using this process's admin token.
+  // The receiving process still independently rejects elevated checks and installs.
+  dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application",true));
+  dynamic windows=shell.Windows();
+  object location=0, root=0;
+  int desktopHandle=0;
+  dynamic desktop=windows.FindWindowSW(ref location,ref root,8,out desktopHandle,1);
+  if(desktop==null||desktopHandle==0)throw new InvalidOperationException("Не найден рабочий стол Windows.");
+  dynamic desktopShell=desktop.Document.Application;
+  desktopShell.ShellExecute(Application.ExecutablePath,"--no-admin --check-update",Path.GetDirectoryName(Application.ExecutablePath),"open",1);
  }
  internal static bool TryElevated(){
   var nonce=Guid.NewGuid().ToString("N");
@@ -855,11 +871,19 @@ sealed class PanelApp : Form {
   if(live!=null||cancel!=null||proxyReady||telegramBusy||recovering||working){
    MessageBox.Show(this,"Останови текущую проверку, активный профиль и локальный Telegram-прокси перед обновлением.","Обновление приложения");return;
   }
+
   if(IsAdmin()){
-   if(updateBridge==null){MessageBox.Show(this,"Закрой панель через «Выход» в трее и запусти её обычным двойным щелчком, не через «Запуск от имени администратора».","Обновление приложения");return;}
-   if(MessageBox.Show(this,"Для проверки обновления панель перезапустится без прав администратора. Продолжить?","Обновление приложения",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
-   try{using(var signal=EventWaitHandle.OpenExisting(updateBridge))signal.Set();CloseWindow();}
-   catch(Exception e){MessageBox.Show(this,e.Message,"Не удалось открыть обновление");}
+   appUpdating=true;appUpdate.Text="Проверяю…";RefreshButtons();
+   try{
+    if(await Task.Run(()=>PanelUpdate.Check())==null){status.Text="Установлена последняя версия.";return;}
+    bool signalled=false;
+    if(updateBridge!=null)try{
+     using(var signal=EventWaitHandle.OpenExisting(updateBridge))signalled=signal.Set();
+    }catch(WaitHandleCannotBeOpenedException){}catch(UnauthorizedAccessException){}
+    if(!signalled)StartupBridge.OpenUpdateFromDesktop();
+    appUpdating=false;CloseWindow();
+   }catch(Exception e){MessageBox.Show(this,e.Message,"Не удалось открыть обновление",MessageBoxButtons.OK,MessageBoxIcon.Warning);}
+   finally{appUpdating=false;if(!closing&&!IsDisposed){appUpdate.Text="Обновить приложение";RefreshButtons();}}
    return;
   }
   appUpdating=true;appUpdate.Text="Проверяю…";RefreshButtons();
