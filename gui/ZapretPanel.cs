@@ -22,6 +22,15 @@ static class Program {
   ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
   Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
   if(args.Contains("--self-test")) { PanelApp.SelfTest(); return; }
+  if(args.Contains("--verify-download")) {
+   string folder=Path.GetDirectoryName(Application.ExecutablePath);
+   Engine.Cache=Path.Combine(folder,"verify-flowseal");
+   try {
+    var result=Engine.Fetch();
+    File.WriteAllText(Path.Combine(folder,"verify-result.txt"),result.Tag+" | profiles: "+result.Profiles().Length);
+   }catch(Exception e){File.WriteAllText(Path.Combine(folder,"verify-result.txt"),e.ToString());Environment.ExitCode=1;}
+   return;
+  }
   Application.Run(new PanelApp());
  }
 }
@@ -54,7 +63,7 @@ sealed class Engine {
  public string Root, Tag;
  static readonly Regex TagPattern=new Regex(@"^2\.\d{1,4}\.\d{1,4}$");
  static readonly Regex ProfilePattern=new Regex(@"^general(?: \([A-Za-z0-9 _.-]{1,60}\))?\.bat$",RegexOptions.IgnoreCase);
- public static readonly string Cache=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ZapretPanel","Flowseal");
+ public static string Cache=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ZapretPanel","Flowseal");
  public static readonly string ReleasePage="https://github.com/Flowseal/zapret-discord-youtube/releases";
  public string[] Profiles() { return Directory.GetFiles(Root,"*.bat").Select(Path.GetFileName).Where(x=>ProfilePattern.IsMatch(x)).OrderBy(x=>x,StringComparer.OrdinalIgnoreCase).ToArray(); }
  static bool Valid(string d) {
@@ -75,6 +84,9 @@ sealed class Engine {
  sealed class LimitedWebClient : WebClient {
   protected override WebRequest GetWebRequest(Uri address) { var w=base.GetWebRequest(address); w.Timeout=12000; var h=w as HttpWebRequest; if(h!=null)h.ReadWriteTimeout=12000; return w; }
  }
+ internal static Dictionary<string,object> FindAsset(Dictionary<string,object> release,string name) {
+  return ((System.Collections.IEnumerable)release["assets"]).Cast<object>().OfType<Dictionary<string,object>>().Single(x=>(string)x["name"]==name);
+ }
  public static Engine Fetch() {
   string api="https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/latest";
   Dictionary<string,object> release;
@@ -83,7 +95,7 @@ sealed class Engine {
   if(!TagPattern.IsMatch(tag) || (bool)release["prerelease"] || (bool)release["draft"]) throw new InvalidOperationException("У последнего релиза формат, который эта версия панели не поддерживает.");
   var old=ReadCache(); if(old!=null && new Version(old.Tag)>=new Version(tag)) return old;
   var name="zapret-discord-youtube-"+tag+".zip";
-  var asset=((object[])release["assets"]).Cast<Dictionary<string,object>>().Single(x=>(string)x["name"]==name);
+  var asset=FindAsset(release,name);
   string url="https://github.com/Flowseal/zapret-discord-youtube/releases/download/"+tag+"/"+name;
   if((string)asset["browser_download_url"]!=url) throw new InvalidDataException("Ссылка на архив не совпала с официальной.");
   object sha;
@@ -174,7 +186,7 @@ sealed class PanelApp : Form {
  }
  Label Line(string name,float size,Color color) {return new Label{Text=name,AutoSize=true,Font=new Font("Segoe UI",size),ForeColor=color,Margin=new Padding(0,4,0,6)};}
  public PanelApp() {
-  Text="Zapret Panel"; StartPosition=FormStartPosition.CenterScreen; ClientSize=new Size(895,555); MinimumSize=new Size(760,500);
+  Text="Zapret Panel 0.1.1"; StartPosition=FormStartPosition.CenterScreen; ClientSize=new Size(895,555); MinimumSize=new Size(760,500);
   AutoScaleMode=AutoScaleMode.Font; Font=new Font("Segoe UI",10); BackColor=background; ForeColor=Color.WhiteSmoke;
   var page=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(21,15,21,13),ColumnCount=1,RowCount=8};
   page.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
@@ -302,6 +314,8 @@ sealed class PanelApp : Form {
    if(f.grid.Columns.Count!=4||f.check.Text!="Проверить все ALT"||f.start.Text!="Запустить")throw new Exception("UI");
    if(!YouOk("HTTP 204")||YouOk("HTTP 403"))throw new Exception("HTTPS classification");
    using(var j=new Job()){}
+   var dto=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>("{\"assets\":[{\"name\":\"other.zip\"},{\"name\":\"zapret-discord-youtube-2.0.0.zip\",\"size\":123}]}");
+   if(Convert.ToInt32(Engine.FindAsset(dto,"zapret-discord-youtube-2.0.0.zip")["size"])!=123)throw new Exception("Release JSON");
    var root=Path.Combine(Path.GetTempPath(),"ZapretPanel-test-"+Guid.NewGuid().ToString("N"));
    Directory.CreateDirectory(root);
    try {
