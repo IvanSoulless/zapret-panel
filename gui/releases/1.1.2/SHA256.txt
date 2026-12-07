@@ -1,0 +1,3 @@
+e971f13ee314faef1be324082d6e597f490ff55534aa28edd00c9a559e594e3f  ZapretPanel-1.1.2-windows-x64.exe
+0c3201eb89e2bda3a86bf6f10c5b26c5c62bc70eef4ff86fe1b3e1a287e0c982  ZapretPanel-1.1.2-windows-x64.zip
+c7a6dc30c6ff6c225ef4a5271cc9d5eeb3976b65409d996f4b1ff605702943b8  ZapretPanel-1.1.2-source.zip
