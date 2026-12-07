@@ -2,6 +2,8 @@
 
 **Zapret Panel — неофициальный форк [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube), не продукт команды Flowseal.**
 
+**Как сделана панель:** это проект в стиле вайбкодинга. Для написания и доработки кода панели я использовал ChatGPT и Codex от OpenAI. Панель построена поверх проекта Flowseal, а не написана с нуля.
+
 Панель для Windows x64: управление Zapret, VPN с подписками и профилями маршрутизации, диагностика и настройки в одном окне.
 
 [Скачать для Windows x64](https://github.com/IvanSoulless/zapret-panel/releases/latest) — в релизе выберите файл `-windows-x64.exe`.
